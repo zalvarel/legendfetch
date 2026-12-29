@@ -12,3 +12,4 @@ cell
 __pycache__/
 *.pyc
 .tmp-*
+!share/legendfetch.png

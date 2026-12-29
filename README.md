@@ -1,140 +1,92 @@
-# legendfetch
+<p align="center">
+  <img src="share/legendfetch.png" alt="legendfetch logo" width="140">
+</p>
 
-Setiap buka terminal, muncul 1 Pokemon **Legendary** atau **Mega** acak dalam
-bentuk pixel art asli, dan di sebelah kanannya spesifikasi laptop dari
-[fastfetch](https://github.com/fastfetch-cli/fastfetch).
+<h1 align="center">legendfetch</h1>
 
-- **Sprite (utama):** sprite 96×96 asli, diperbesar tepat 4× (tanpa
-  penghalusan), lalu ditampilkan dengan sixel. Butuh terminal **foot**.
-- **Half block (cadangan):** karakter `▀`/`▄` dengan warna truecolor. Dipakai
-  kalau sixel tidak bisa, misalnya di terminal lain, di dalam tmux/screen, atau
-  kalau jendela terlalu kecil untuk sprite.
-- Kalau keduanya tidak muat, yang tampil fastfetch biasa dengan config-mu sendiri.
+<p align="center">
+  A random Legendary or Mega Pokémon, in pixel art, next to your system info every time you open a terminal.
+</p>
 
-Gambar diolah sekali di awal (`legendfetch-build`). Saat terminal dibuka,
-`legendfetch` hanya bash dan fastfetch: tanpa internet, tanpa Python, tanpa chafa.
+<p align="center"><a href="README.id.md">Bahasa Indonesia</a></p>
 
-## Kebutuhan
+![legendfetch demo](docs/demo.webp)
 
-Semua dari repo resmi Arch, bukan AUR:
+## Features
+
+- 170 sprites: 71 Legendary, 97 Mega and 2 Primal
+- Sharp pixel art through sixel, with a transparent background
+- Falls back to half blocks (`▀▄`) in terminals that are not `foot`, and to plain `fastfetch` when the window is too small
+- Never shows the same Pokémon twice in a row
+- Fast: sprites are converted once, so a new terminal needs no internet and no Python
+- Leaves your own `fastfetch` config alone
+
+## Requirements
+
+- `fastfetch`, `python`, `python-pillow`
+- `fish`, for the automatic greeting
+- `foot`, for the full pixel art
+
+On Arch Linux:
 
 ```sh
-sudo pacman -S --needed fastfetch python python-pillow
+sudo pacman -S --needed fastfetch python python-pillow fish foot
 ```
 
-Python dan Pillow hanya dipakai `legendfetch-build`.
+## Install
 
-## Pasang
+Run this inside `foot`, so the sprites match your font size:
 
 ```sh
-git clone <repo> legendfetch && cd legendfetch
+git clone https://github.com/zalvarel/legendfetch.git
+cd legendfetch
+./legendfetch-build --mode all
 ./install.sh
-legendfetch-build        # sekali saja, butuh internet, jalankan DARI TERMINAL FOOT
 ```
 
-`install.sh` tidak memakai sudo. Yang dipasang:
+`legendfetch-build` downloads the sprites and converts them. You only need it once. If you already have a `fish_greeting`, the installer shows where it is and does not change it.
 
-| File | Isi |
+Open a new terminal and a legend appears.
+
+## Usage
+
+| Command | What it does |
 |---|---|
-| `~/.local/bin/legendfetch` | runtime (bash) |
-| `~/.local/bin/legendfetch-build` | pengunduh & pengubah gambar (Python) |
-| `~/.config/legendfetch/config.jsonc` | config fastfetch khusus legendfetch |
-| `~/.config/fish/conf.d/legendfetch.fish` | `fish_greeting`, hanya untuk shell interaktif |
+| `legendfetch` | Random Pokémon |
+| `legendfetch mewtwo` | A Pokémon by name |
+| `legendfetch --legendary` | Legendary only |
+| `legendfetch --mega` | Mega and Primal only |
+| `legendfetch --sprite` | Force pixel art |
+| `legendfetch --block` | Force half blocks |
+| `legendfetch --list` | List the names |
+| `legendfetch --help` | Show all options |
 
-Config fastfetch milikmu (`~/.config/fastfetch/`) tidak disentuh.
+## Changed your font?
 
-Kalau sudah ada `fish_greeting` lain (di `config.fish`, `conf.d/*.fish`, atau
-`functions/`), installer **tidak** memasang greeting dan tidak mengubah file
-itu. Installer hanya menunjukkan lokasinya. Setelah itu kamu bisa:
-
-- menambahkan baris `legendfetch` ke greeting-mu sendiri, atau
-- menjalankan `./install.sh --greeting` supaya greeting legendfetch tetap
-  dipasang di `conf.d`. Ingat, `fish_greeting` di `config.fish` dibaca belakangan,
-  jadi yang di sana tetap menang.
-
-Kalau `~/.local/bin` belum ada di PATH: `fish_add_path ~/.local/bin`.
-
-### Hasil build
-
-```
-~/.local/share/legendfetch/
-├── sprite/cell                                  ukuran sel + balasan terminal untuk \e[16t
-├── sprite/{legendary,mega}/{nama}.{kolom}x{baris}.six
-└── block/{large,small}/{legendary,mega}/{nama}.txt  (+ index)
-~/.cache/legendfetch/                            CSV & PNG mentah (boleh dihapus)
-```
-
-Daftar Pokemon diambil dari CSV PokeAPI, tidak di-hardcode:
-- Legendary: `is_default=1` dan `is_legendary=1`
-- Mega: `is_mega=1`, ditambah Groudon dan Kyogre Primal (masuk folder `mega`)
-
-Opsi `legendfetch-build`:
-
-| Opsi | Arti |
-|---|---|
-| `--mode sprite\|block\|all` | buat sebagian saja (bawaan `all`) |
-| `--force` | buat ulang semuanya |
-| `--mythical` | ikut sertakan Mythical (folder `mythical/`) |
-| `--only a,b` | proses nama tertentu saja |
-| `--offline` | pakai cache saja |
-| `--cell 9x20` | paksa ukuran sel (kalau terminal tidak bisa ditanya) |
-| `--list` | lihat daftar target |
-
-Build bisa dilanjutkan kalau terputus: yang sudah jadi akan dilewati. File
-ditulis secara atomik, jadi tidak akan ada hasil setengah jadi.
-
-> **Ganti font atau ukuran font terminal?** Ukuran sel berubah, dan sprite akan
-> terlihat salah ukuran atau tidak muncul lagi. Jalankan ulang dari foot:
-> `legendfetch-build --force`
-
-## Pakai
+Sprites are made for one character size. After changing the font or its size, build them again inside `foot`:
 
 ```sh
-legendfetch                # acak
-legendfetch mewtwo         # Pokemon tertentu
-legendfetch "charizard mega x"
-legendfetch --legendary    # acak dari Legendary saja
-legendfetch --mega         # acak dari Mega/Primal saja
-legendfetch --sprite       # paksa sprite
-legendfetch --block        # paksa half block
-legendfetch --list
-legendfetch --help
+legendfetch-build --mode all --force
 ```
 
-Sprite dipakai kalau semua syarat ini terpenuhi:
+## Files
 
-- `TERM` diawali `foot`
-- tidak berjalan di dalam tmux atau screen
-- balasan terminal untuk `\e[16t` sama dengan yang tersimpan di `sprite/cell`
-- jendela cukup besar untuk gambar terpilih: kolom ≥ lebar gambar + 52 dan
-  baris ≥ tinggi gambar + 4
+| Path | Contents |
+|---|---|
+| `~/.local/bin/` | `legendfetch`, `legendfetch-build` |
+| `~/.config/legendfetch/config.jsonc` | Layout and colors |
+| `~/.config/fish/conf.d/legendfetch.fish` | The greeting |
+| `~/.local/share/legendfetch/` | Converted sprites |
 
-Kalau gambar yang terpilih tidak muat, legendfetch memilih Pokemon lain yang
-muat. Kalau tetap tidak ada, legendfetch pindah ke half block. Pokemon yang
-sama tidak akan muncul dua kali berturut-turut.
-
-## Hapus
+## Uninstall
 
 ```sh
-./uninstall.sh              # program, config, greeting, data, cache
-./uninstall.sh --keep-data  # data gambar disimpan
+./uninstall.sh
 ```
 
-Yang dihapus hanya file buatan legendfetch. File yang bernama sama tetapi
-bukan buatan legendfetch akan dilewati.
+## Credits
 
-## Kredit
+- Sprites and data: [PokeAPI](https://github.com/PokeAPI)
+- System info: [fastfetch](https://github.com/fastfetch-cli/fastfetch)
 
-- Data dan sprite: [PokeAPI](https://pokeapi.co/)
-  ([pokeapi](https://github.com/PokeAPI/pokeapi),
-  [sprites](https://github.com/PokeAPI/sprites)), diunduh dari
-  `raw.githubusercontent.com/PokeAPI`.
-- [fastfetch](https://github.com/fastfetch-cli/fastfetch)
-
-## Catatan hak cipta
-
-Pokémon beserta nama dan gambarnya adalah milik Nintendo, Creatures Inc., dan
-GAME FREAK Inc. **legendfetch adalah proyek penggemar yang tidak resmi**, tidak
-berafiliasi dengan dan tidak didukung oleh pihak-pihak tersebut. Repo ini hanya
-berisi kode. Gambar diunduh sendiri oleh pengguna ke komputernya dan tidak
-disebarkan ulang.
+legendfetch is an unofficial fan project. Pokémon and its characters belong to Nintendo, Creatures and GAME FREAK. This repository does not ship the sprite files; they are downloaded to your computer when you build.
