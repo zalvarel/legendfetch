@@ -90,3 +90,7 @@ legendfetch-build --mode all --force
 - System info: [fastfetch](https://github.com/fastfetch-cli/fastfetch)
 
 legendfetch is an unofficial fan project. Pokémon and its characters belong to Nintendo, Creatures and GAME FREAK. This repository does not ship the sprite files; they are downloaded to your computer when you build.
+
+## License
+
+The code is under the [MIT License](LICENSE). It does not cover Pokémon sprites, names or characters.

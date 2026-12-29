@@ -90,3 +90,7 @@ legendfetch-build --mode all --force
 - Info sistem: [fastfetch](https://github.com/fastfetch-cli/fastfetch)
 
 legendfetch adalah proyek penggemar tidak resmi. Pokémon dan karakternya milik Nintendo, Creatures, dan GAME FREAK. Repo ini tidak menyertakan file sprite; file tersebut diunduh ke komputermu saat proses build.
+
+## Lisensi
+
+Kodenya memakai [Lisensi MIT](LICENSE). Lisensi ini tidak mencakup sprite, nama, dan karakter Pokémon.
