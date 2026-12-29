@@ -1,0 +1,14 @@
+# Gambar dan hasil konversi tidak masuk repo: repo hanya berisi kode.
+*.png
+*.six
+*.csv
+*.txt
+/data/
+/cache/
+/sprite/
+/block/
+index
+cell
+__pycache__/
+*.pyc
+.tmp-*

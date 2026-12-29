@@ -1,0 +1,545 @@
+#!/usr/bin/env python3
+# legendfetch - bagian build (dijalankan sekali, butuh internet)
+"""legendfetch-build: unduh sprite pixel art Pokemon Legendary/Mega dari PokeAPI
+dan ubah menjadi logo fastfetch.
+
+Dua mode, sumbernya sama (sprite 96x96):
+  sprite : diperbesar tepat 4x (NEAREST), dikodekan sixel.
+           ~/.local/share/legendfetch/sprite/{kategori}/{nama}.{kolom}x{baris}.six
+  block  : half block (▀ ▄) ANSI truecolor, cadangan tanpa sixel.
+           ~/.local/share/legendfetch/block/{large,small}/{kategori}/{nama}.txt
+"""
+
+import argparse
+import concurrent.futures as cf
+import csv
+import io
+import os
+import re
+import select
+import struct
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+try:
+    from PIL import Image
+except ImportError:
+    sys.exit("legendfetch-build: butuh Pillow. Pasang: sudo pacman -S python-pillow")
+
+RAW = "https://raw.githubusercontent.com/PokeAPI"
+CSV_URL = RAW + "/pokeapi/master/data/v2/csv/{}.csv"
+IMG_SPRITE = RAW + "/sprites/master/sprites/pokemon/{}.png"   # pixel art 96x96
+
+PRIMALS = ("groudon-primal", "kyogre-primal")
+
+MAX_BYTES = 5 * 1024 * 1024
+TIMEOUT = 20
+RETRIES = 2          # coba ulang 2x => maksimal 3 percobaan
+WORKERS = 6
+PNG_SIG = b"\x89PNG\r\n\x1a\n"
+
+CROP_ALPHA = 128     # crop ke area alpha >= 128 (kedua mode)
+SPRITE_SCALE = 4     # sprite: perbesar tepat 4x
+BLOCK_ALPHA = 110    # block: piksel terlihat kalau alpha >= 110
+BLOCK_SIZES = {"large": (44, 40), "small": (30, 28)}  # maks piksel (lebar, tinggi)
+
+XDG_DATA = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+XDG_CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+DATA_DIR = XDG_DATA / "legendfetch"
+SPRITE_DIR = DATA_DIR / "sprite"
+BLOCK_DIR = DATA_DIR / "block"
+CACHE_DIR = XDG_CACHE / "legendfetch"
+
+Image.MAX_IMAGE_PIXELS = 4_000_000  # sprite cuma 96x96
+SAFE_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+UA = "legendfetch-build/1.0 (+python-urllib)"
+
+
+class NotFound(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- utilitas
+
+def atomic_write(path: Path, data: bytes) -> None:
+    """Tulis ke file sementara di folder yang sama lalu os.replace()."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=path.suffix)
+    try:
+        um = os.umask(0)
+        os.umask(um)
+        os.fchmod(fd, 0o666 & ~um)  # mkstemp membuat 0600; samakan dengan file biasa
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def fetch(url: str) -> bytes:
+    """GET dengan timeout, batas ukuran, dan coba ulang. 404 -> NotFound."""
+    last = None
+    for attempt in range(RETRIES + 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+                length = r.headers.get("Content-Length")
+                if length and length.isdigit() and int(length) > MAX_BYTES:
+                    raise ValueError(f"terlalu besar ({length} byte)")
+                data = r.read(MAX_BYTES + 1)
+                if len(data) > MAX_BYTES:
+                    raise ValueError("terlalu besar (> 5 MB)")
+                return data
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                raise NotFound(url) from None
+            last = f"HTTP {e.code}"
+            if e.code == 429 and attempt < RETRIES:
+                ra = e.headers.get("Retry-After", "")
+                wait = int(ra) if ra.isdigit() else 10 * (attempt + 1)
+                time.sleep(min(wait, 60))
+                continue
+        except ValueError:
+            raise
+        except Exception as e:  # timeout, koneksi putus, dll.
+            last = f"{type(e).__name__}: {e}"
+        if attempt < RETRIES:
+            time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(last or "gagal mengunduh")
+
+
+def check_png(data: bytes) -> None:
+    if not data.startswith(PNG_SIG):
+        raise ValueError("bukan file PNG")
+    with Image.open(io.BytesIO(data)) as im:
+        if im.format != "PNG":
+            raise ValueError("bukan file PNG")
+        im.verify()
+
+
+# ---------------------------------------------------------------- data CSV
+
+def load_csv(name: str, offline: bool) -> list:
+    path = CACHE_DIR / "csv" / f"{name}.csv"
+    if not path.exists() or (not offline and time.time() - path.stat().st_mtime > 7 * 86400):
+        if offline:
+            raise SystemExit(f"legendfetch-build: {path} belum ada dan mode --offline aktif")
+        try:
+            data = fetch(CSV_URL.format(name))
+            atomic_write(path, data)
+        except Exception as e:
+            if not path.exists():
+                raise SystemExit(f"legendfetch-build: gagal mengambil {name}.csv: {e}")
+            print(f"  peringatan: pakai {name}.csv lama dari cache ({e})", file=sys.stderr)
+    with open(path, newline="", encoding="utf-8") as f:
+        return list(csv.DictReader(f))
+
+
+def build_targets(mythical: bool, offline: bool) -> list:
+    """Kembalikan daftar (kategori, nama, pokemon_id)."""
+    pokemon = load_csv("pokemon", offline)
+    species = load_csv("pokemon_species", offline)
+    forms = load_csv("pokemon_forms", offline)
+
+    sp = {r["id"]: r for r in species}
+    by_id = {r["id"]: r for r in pokemon}
+    by_name = {r["identifier"]: r for r in pokemon}
+
+    targets = {}  # pokemon_id -> (kategori, nama)
+
+    for r in pokemon:
+        if r["is_default"] != "1":
+            continue
+        s = sp.get(r["species_id"])
+        if not s:
+            continue
+        if s["is_legendary"] == "1":
+            targets[r["id"]] = ("legendary", r["identifier"])
+        elif mythical and s["is_mythical"] == "1":
+            targets[r["id"]] = ("mythical", r["identifier"])
+
+    for f in forms:
+        if f.get("is_mega") == "1" and f["pokemon_id"] in by_id:
+            targets[f["pokemon_id"]] = ("mega", by_id[f["pokemon_id"]]["identifier"])
+
+    for name in PRIMALS:
+        r = by_name.get(name)
+        if r:
+            targets[r["id"]] = ("mega", name)
+        else:
+            print(f"  peringatan: {name} tidak ada di pokemon.csv", file=sys.stderr)
+
+    out = []
+    for pid, (cat, name) in targets.items():
+        if SAFE_NAME.match(name) and pid.isdigit():
+            out.append((cat, name, int(pid)))
+    out.sort(key=lambda t: (t[0], t[2]))
+    return out
+
+
+# ---------------------------------------------------------------- gambar
+
+def get_sprite(pid: int, offline: bool) -> Image.Image:
+    cache = CACHE_DIR / "png-sprite" / f"{pid}.png"
+    data = None
+    if cache.exists():
+        data = cache.read_bytes()
+        try:
+            check_png(data)
+        except Exception:
+            cache.unlink(missing_ok=True)
+            data = None
+    if data is None:
+        if offline:
+            raise RuntimeError("sprite belum ada di cache (--offline)")
+        try:
+            data = fetch(IMG_SPRITE.format(pid))
+        except NotFound:
+            raise RuntimeError(f"sprite tidak ada (404): {IMG_SPRITE.format(pid)}") from None
+        check_png(data)
+        atomic_write(cache, data)
+    with Image.open(io.BytesIO(data)) as im:
+        im.load()
+        im = im.convert("RGBA")
+    bbox = im.getchannel("A").point(lambda v: 255 if v >= CROP_ALPHA else 0).getbbox()
+    if not bbox:
+        raise ValueError("sprite kosong (transparan semua)")
+    return im.crop(bbox)
+
+
+# ---------------------------------------------------------------- sprite / sixel
+
+def sixel(im: Image.Image) -> str:  # im = RGBA
+    w, h = im.size
+    a = im.getchannel("A").tobytes()
+    q = im.convert("RGB").quantize(255, method=Image.Quantize.MEDIANCUT,
+                                   dither=Image.Dither.FLOYDSTEINBERG)
+    p = q.getpalette()
+    d = q.tobytes()
+    out = ['\x1bP0;1;0q"1;1;%d;%d' % (w, h)]  # P2=1: area kosong transparan
+    for c in sorted({d[i] for i in range(w * h) if a[i] >= CROP_ALPHA}):
+        out.append("#%d;2;%d;%d;%d" % (c, *(round(v * 100 / 255) for v in p[c * 3:c * 3 + 3])))
+    for y0 in range(0, h, 6):
+        rows = {}
+        for dy in range(min(6, h - y0)):
+            o = (y0 + dy) * w
+            for x in range(w):
+                if a[o + x] >= CROP_ALPHA:
+                    rows.setdefault(d[o + x], bytearray(w))[x] |= 1 << dy
+        for c, r in rows.items():
+            out.append("#%d" % c)
+            i = 0
+            n = len(r.rstrip(b"\0"))
+            while i < n:
+                j = i
+                while j < n and r[j] == r[i]:
+                    j += 1
+                s = chr(63 + r[i])
+                out.append("!%d%s" % (j - i, s) if j - i > 3 else s * (j - i))
+                i = j
+            out.append("$")
+        out.append("-")
+    if out[-1] == "-":
+        out.pop()
+    out.append("\x1b\\")
+    return "".join(out)
+
+
+def sprite_canvas(im: Image.Image, cw: int, ch: int):
+    """Perbesar tepat 4x NEAREST, taruh di kanvas kelipatan sel
+    (tengah horizontal, rata BAWAH). Kembalikan (kanvas, kolom, baris)."""
+    im = im.resize((im.width * SPRITE_SCALE, im.height * SPRITE_SCALE), Image.NEAREST)
+    cols = -(-im.width // cw)
+    rows = -(-im.height // ch)
+    canvas = Image.new("RGBA", (cols * cw, rows * ch), (0, 0, 0, 0))
+    canvas.paste(im, ((canvas.width - im.width) // 2, canvas.height - im.height))
+    return canvas, cols, rows
+
+
+def sprite_paths(cat: str, name: str) -> list:
+    return list((SPRITE_DIR / cat).glob(f"{name}.*x*.six"))
+
+
+def make_sprite(im, cat, name, cell, force) -> str:
+    old = sprite_paths(cat, name)
+    if not force and any(p.stat().st_size > 0 for p in old):
+        return "skip"
+    canvas, cols, rows = sprite_canvas(im, *cell)
+    path = SPRITE_DIR / cat / f"{name}.{cols}x{rows}.six"
+    atomic_write(path, sixel(canvas).encode("ascii"))
+    for p in old:
+        if p != path:
+            p.unlink(missing_ok=True)
+    return f"{cols}x{rows}"
+
+
+# ---------------------------------------------------------------- half block
+
+def half_block(im: Image.Image, max_w: int, max_h: int) -> str:
+    w, h = im.size
+    scale = min(1.0, max_w / w, max_h / h)  # jangan memperbesar
+    if scale < 1.0:
+        nw = max(1, min(max_w, round(w * scale)))
+        nh = max(1, min(max_h, round(h * scale)))
+        im = im.convert("RGBa").resize((nw, nh), Image.BOX).convert("RGBA")
+    if im.height % 2:  # tinggi ganjil: tambah 1 baris transparan di atas
+        pad = Image.new("RGBA", (im.width, im.height + 1), (0, 0, 0, 0))
+        pad.paste(im, (0, 1))
+        im = pad
+    w, h = im.size
+    px = im.load()
+    lines = []
+    for y in range(0, h, 2):
+        parts = []
+        for x in range(w):
+            t = px[x, y]
+            b = px[x, y + 1]
+            tv, bv = t[3] >= BLOCK_ALPHA, b[3] >= BLOCK_ALPHA
+            if tv and bv:
+                parts.append("\x1b[38;2;%d;%d;%d;48;2;%d;%d;%dm\u2580" % (*t[:3], *b[:3]))
+            elif tv:
+                parts.append("\x1b[0;38;2;%d;%d;%dm\u2580" % t[:3])
+            elif bv:
+                parts.append("\x1b[0;38;2;%d;%d;%dm\u2584" % b[:3])
+            else:
+                parts.append("\x1b[0m ")
+        # rapikan: beberapa sel kosong berurutan cukup 1 reset
+        line = re.sub(r"(?:\x1b\[0m ){2,}",
+                      lambda m: "\x1b[0m" + " " * (len(m.group()) // 5), "".join(parts))
+        lines.append(line + "\x1b[0m")
+    return "\n".join(lines) + "\n"
+
+
+def block_paths(cat: str, name: str) -> dict:
+    return {s: BLOCK_DIR / s / cat / f"{name}.txt" for s in BLOCK_SIZES}
+
+
+def make_block(im, cat, name, force) -> str:
+    paths = block_paths(cat, name)
+    if not force and all(p.exists() and p.stat().st_size > 0 for p in paths.values()):
+        return "skip"
+    for size, (mw, mh) in BLOCK_SIZES.items():
+        atomic_write(paths[size], half_block(im, mw, mh).encode("utf-8"))
+    return "ok"
+
+
+ESC_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def write_block_index() -> None:
+    """block/{large,small}/index: 'kategori nama kolom baris' per baris, dibaca runtime."""
+    for size in BLOCK_SIZES:
+        base = BLOCK_DIR / size
+        if not base.is_dir():
+            continue
+        rows = []
+        for p in sorted(base.glob("*/*.txt")):
+            try:
+                lines = p.read_text(encoding="utf-8").splitlines()
+            except OSError:
+                continue
+            if not lines:
+                continue
+            cols = max(len(ESC_RE.sub("", l)) for l in lines)
+            rows.append(f"{p.parent.name} {p.stem} {cols} {len(lines)}")
+        atomic_write(base / "index", ("\n".join(rows) + "\n").encode())
+
+
+# ---------------------------------------------------------------- ukuran sel
+
+def query_cell():
+    """Tanya terminal: TIOCGWINSZ dan balasan \\e[16t dari /dev/tty.
+    Kembalikan (cw, ch, reply); yang tidak didapat = None."""
+    import fcntl
+    import termios
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    except OSError:
+        return None, None, None
+    cw = ch = reply = None
+    try:
+        rows, cols, xp, yp = struct.unpack("HHHH", fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\0" * 8))
+        if cols and rows and xp and yp:
+            cw, ch = xp // cols, yp // rows
+        old = termios.tcgetattr(fd)
+        new = termios.tcgetattr(fd)
+        new[3] &= ~(termios.ICANON | termios.ECHO)
+        try:
+            termios.tcsetattr(fd, termios.TCSANOW, new)
+            os.write(fd, b"\x1b[16t")
+            buf = b""
+            end = time.monotonic() + 0.5
+            while not buf.endswith(b"t") and time.monotonic() < end:
+                r, _, _ = select.select([fd], [], [], max(0.0, end - time.monotonic()))
+                if not r:
+                    break
+                buf += os.read(fd, 64)
+            m = re.search(rb"\x1b\[6;(\d+);(\d+)t", buf)
+            if m:
+                reply = f"6;{int(m.group(1))};{int(m.group(2))}"
+                ch, cw = int(m.group(1)), int(m.group(2))
+        finally:
+            termios.tcsetattr(fd, termios.TCSAFLUSH, old)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+    return cw, ch, reply
+
+
+def read_cell_file():
+    try:
+        kv = dict(l.split("=", 1) for l in (SPRITE_DIR / "cell").read_text().split() if "=" in l)
+    except OSError:
+        return None, None
+    m = re.fullmatch(r"(\d{1,3})x(\d{1,3})", kv.get("cell", ""))
+    return ((int(m.group(1)), int(m.group(2))) if m else None), kv.get("reply")
+
+
+def resolve_cell(arg_cell, ap):
+    """Urutan: --cell, lalu terminal asli (\\e[16t), lalu file cell yang tersimpan.
+    File cell hanya ditulis kalau nilainya dari --cell atau dari terminal.
+    Kembalikan (cell, berubah_dari_file_lama)."""
+    file_cell, file_reply = read_cell_file()
+    tw, th, reply = query_cell()
+    if arg_cell:
+        m = re.fullmatch(r"(\d{1,3})x(\d{1,3})", arg_cell.strip())
+        if not m or not all(0 < int(v) < 200 for v in m.groups()):
+            ap.error("--cell harus berbentuk LEBARxTINGGI, mis. 9x20")
+        cell = (int(m.group(1)), int(m.group(2)))
+        if tw and (tw, th) != cell:
+            print(f"  peringatan: terminal melapor sel {tw}x{th}, tapi --cell {arg_cell} dipakai",
+                  file=sys.stderr)
+        if reply is None or (tw, th) != cell:
+            reply = f"6;{cell[1]};{cell[0]}"
+            print(f"  catatan: balasan \\e[16t disimpan sebagai perkiraan {reply}", file=sys.stderr)
+        source = "--cell"
+    elif tw and reply:
+        cell, source = (tw, th), "terminal"
+    elif file_cell and file_reply:
+        print(f"Ukuran sel: {file_cell[0]}x{file_cell[1]} (dari file cell, balasan 16t: {file_reply})")
+        return file_cell, False
+    elif tw:
+        cell, source = (tw, th), "TIOCGWINSZ"
+        reply = f"6;{th};{tw}"
+        print(f"  catatan: terminal tidak membalas \\e[16t, disimpan perkiraan {reply}",
+              file=sys.stderr)
+    else:
+        ap.error("ukuran sel terminal tidak terbaca dan file cell belum ada. "
+                 "Jalankan dari foot, atau beri --cell 9x20")
+    changed = file_cell is not None and file_cell != cell
+    if (cell, reply) != (file_cell, file_reply):
+        atomic_write(SPRITE_DIR / "cell", f"cell={cell[0]}x{cell[1]}\nreply={reply}\n".encode())
+    print(f"Ukuran sel: {cell[0]}x{cell[1]} (dari {source}, balasan 16t: {reply})")
+    if changed:
+        print(f"  ukuran sel berubah ({file_cell[0]}x{file_cell[1]} -> {cell[0]}x{cell[1]}), "
+              "sprite dibuat ulang")
+    return cell, changed
+
+
+# ---------------------------------------------------------------- per Pokemon
+
+def process(cat, name, pid, modes, cell, force_sprite, force_block, offline) -> str:
+    need_sprite = "sprite" in modes and (force_sprite or not any(
+        p.stat().st_size > 0 for p in sprite_paths(cat, name)))
+    need_block = "block" in modes and (force_block or not all(
+        p.exists() and p.stat().st_size > 0 for p in block_paths(cat, name).values()))
+    if not need_sprite and not need_block:
+        return "skip"
+    im = get_sprite(pid, offline)
+    res = []
+    if "sprite" in modes:
+        res.append("sprite " + make_sprite(im, cat, name, cell, force_sprite))
+    if "block" in modes:
+        res.append("block " + make_block(im, cat, name, force_block))
+    return ", ".join(res)
+
+
+# ---------------------------------------------------------------- main
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        prog="legendfetch-build",
+        description="Unduh & konversi Pokemon Legendary dan Mega untuk legendfetch.")
+    ap.add_argument("--mode", choices=("all", "sprite", "block"), default="all",
+                    help="sprite (sixel), block (half block), atau all (bawaan)")
+    ap.add_argument("--force", action="store_true", help="buat ulang semua hasil")
+    ap.add_argument("--mythical", action="store_true", help="ikut sertakan Mythical (folder mythical/)")
+    ap.add_argument("--only", metavar="NAMA[,NAMA..]", help="proses nama tertentu saja")
+    ap.add_argument("--offline", action="store_true", help="hanya pakai cache, tanpa internet")
+    ap.add_argument("--cell", metavar="LxT", help="paksa ukuran sel terminal (piksel), mis. 9x20")
+    ap.add_argument("--list", action="store_true", help="tampilkan daftar target lalu keluar")
+    args = ap.parse_args()
+
+    modes = {"all": ("sprite", "block"), "sprite": ("sprite",), "block": ("block",)}[args.mode]
+
+    print("Mengambil data CSV PokeAPI...")
+    targets = build_targets(args.mythical, args.offline)
+    counts = {}
+    for cat, _, _ in targets:
+        counts[cat] = counts.get(cat, 0) + 1
+    print("Target: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+
+    if args.only:
+        want = {n.strip().lower() for n in args.only.split(",") if n.strip()}
+        found = {t[1] for t in targets}
+        for n in sorted(want - found):
+            print(f"  peringatan: '{n}' bukan target (bukan Legendary/Mega)", file=sys.stderr)
+        targets = [t for t in targets if t[1] in want]
+
+    if args.list:
+        for cat, name, pid in targets:
+            print(f"{cat:10} {pid:6} {name}")
+        return 0
+
+    cell, cell_changed = None, False
+    if "sprite" in modes:
+        cell, cell_changed = resolve_cell(args.cell, ap)
+
+    ok = skip = 0
+    failed = []
+    with cf.ThreadPoolExecutor(max_workers=WORKERS) as ex:
+        futs = {ex.submit(process, c, n, p, modes, cell, args.force or cell_changed,
+                          args.force, args.offline): (c, n) for c, n, p in targets}
+        for done, fut in enumerate(cf.as_completed(futs), 1):
+            cat, name = futs[fut]
+            try:
+                res = fut.result()
+                if res == "skip":
+                    skip += 1
+                else:
+                    ok += 1
+                print(f"  [{done:3}/{len(futs)}] {cat}/{name}: {res}")
+            except Exception as e:
+                failed.append((cat, name, str(e)))
+                print(f"  [{done:3}/{len(futs)}] GAGAL {cat}/{name}: {e}")
+
+    if "block" in modes:
+        write_block_index()
+
+    print(f"\nSelesai: {ok} diproses, {skip} dilewati (sudah ada), {len(failed)} gagal.")
+    print(f"Lokasi: {DATA_DIR}")
+    if failed:
+        print("Yang gagal:")
+        for cat, name, err in sorted(failed):
+            print(f"  - {cat}/{name}: {err}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\nDihentikan. Jalankan lagi untuk melanjutkan.", file=sys.stderr)
+        sys.exit(130)

@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+# legendfetch - runtime: 1 Pokemon Legendary/Mega acak + spesifikasi dari fastfetch.
+# Dipanggil tiap buka terminal. Tanpa internet, tanpa Python, tanpa chafa.
+#
+# Urutan tampilan: sprite (sixel) -> block large -> block small -> fastfetch biasa.
+# Sengaja TIDAK memakai `set -e`: apa pun yang gagal harus jatuh ke fastfetch biasa,
+# jangan sampai terminal gagal terbuka.
+#
+# Soal kecepatan: bash di sini lambat untuk loop panjang (regex ~50 us, ekspansi
+# ~15 us per operasi). Jadi data tidak diurai semua: pilih acak dulu, urai satu
+# entri, cek muat atau tidak, ulangi (rejection sampling). Hasilnya tetap acak
+# merata di antara yang muat. Loop penuh hanya dipakai kalau sampling gagal.
+
+LF_DATA=${XDG_DATA_HOME:-$HOME/.local/share}/legendfetch
+LF_CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/legendfetch/config.jsonc
+LF_STATE=${XDG_STATE_HOME:-$HOME/.local/state}/legendfetch
+
+# Isi config maksimal 48 kolom + padding logo (kiri 1, kanan 3) = 52.
+NEED_COLS=52
+NEED_ROWS=4
+CATEGORIES=(legendary mega mythical)
+TRIES=48
+
+usage() {
+    cat <<'EOF'
+Pakai: legendfetch [OPSI] [NAMA]
+
+Tampilkan 1 Pokemon Legendary/Mega acak di samping info fastfetch.
+
+  NAMA          tampilkan Pokemon tertentu, mis. "legendfetch mewtwo"
+  --legendary   acak dari Legendary saja
+  --mega        acak dari Mega (termasuk Primal) saja
+  --mythical    acak dari Mythical saja (kalau dibuat dengan legendfetch-build --mythical)
+  --sprite      paksa mode sprite (sixel)
+  --block       paksa mode half block
+  --list        daftar Pokemon yang tersedia
+  -h, --help    tampilkan bantuan ini
+
+Data dibuat sekali dengan: legendfetch-build
+EOF
+}
+
+plain() {
+    # fastfetch biasa, dengan config milik pengguna sendiri
+    [[ -n $1 ]] && printf 'legendfetch: %s\n' "$1" >&2
+    if command -v fastfetch >/dev/null 2>&1; then
+        exec fastfetch
+    fi
+    printf 'legendfetch: fastfetch tidak ditemukan (sudo pacman -S fastfetch)\n' >&2
+    exit 0
+}
+
+# ------------------------------------------------------------------ argumen
+want_cats=()
+force=""
+name=""
+do_list=""
+while (($#)); do
+    case $1 in
+        -h | --help) usage; exit 0 ;;
+        --legendary) want_cats+=(legendary) ;;
+        --mega) want_cats+=(mega) ;;
+        --mythical) want_cats+=(mythical) ;;
+        --sprite) force=sprite ;;
+        --block) force=block ;;
+        --list) do_list=1 ;;
+        --) shift; name=${1-}; break ;;
+        -*) printf 'legendfetch: opsi tidak dikenal: %s (lihat --help)\n' "$1" >&2; exit 2 ;;
+        *) name=$1 ;;
+    esac
+    shift
+done
+((${#want_cats[@]})) || want_cats=("${CATEGORIES[@]}")
+cats=" ${want_cats[*]} "
+
+if [[ -n $name ]]; then
+    raw_name=$name
+    name=${name,,}
+    name=${name// /-}
+    if [[ ! $name =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]]; then
+        printf 'legendfetch: nama tidak valid: %s\n' "$raw_name" >&2
+        exit 2
+    fi
+fi
+
+# ------------------------------------------------------------------ data
+# sprite_list: path file .six   (ukuran dari nama file: nama.KOLOMxBARIS.six)
+# large_list / small_list: baris index "kategori nama kolom baris"
+shopt -s nullglob
+sprite_list=()
+for c in "${want_cats[@]}"; do
+    sprite_list+=("$LF_DATA/sprite/$c"/*.six)
+done
+large_list=()
+small_list=()
+[[ -r $LF_DATA/block/large/index ]] && mapfile -t large_list <"$LF_DATA/block/large/index"
+[[ -r $LF_DATA/block/small/index ]] && mapfile -t small_list <"$LF_DATA/block/small/index"
+
+# parse JENIS ENTRI -> e_cat e_name e_w e_h e_file. Gagal kalau entri rusak.
+parse() {
+    local b d
+    if [[ $1 == sprite ]]; then
+        e_file=$2
+        b=${2##*/}
+        b=${b%.six}
+        d=${b##*.}
+        e_name=${b%.*}
+        e_w=${d%x*}
+        e_h=${d#*x}
+        e_cat=${2%/*}
+        e_cat=${e_cat##*/}
+        [[ $e_name != "$b" ]] || return 1
+    else
+        read -r e_cat e_name e_w e_h _ <<<"$2" || return 1
+        e_file=$LF_DATA/block/$1/$e_cat/$e_name.txt
+    fi
+    [[ -n $e_w && -n $e_h && $e_w$e_h != *[!0-9]* && $e_name != *[!a-z0-9-]* ]]
+}
+
+if [[ -n $do_list ]]; then
+    declare -A seen=()
+    for e in "${sprite_list[@]}"; do
+        parse sprite "$e" && seen["$e_cat $e_name"]=1
+    done
+    for e in "${large_list[@]}" "${small_list[@]}"; do
+        read -r c n _ <<<"$e"
+        [[ $cats == *" $c "* ]] && seen["$c $n"]=1
+    done
+    if ((${#seen[@]} == 0)); then
+        printf 'legendfetch: data belum ada. Jalankan: legendfetch-build\n' >&2
+        exit 1
+    fi
+    printf '%s\n' "${!seen[@]}" | sort | awk '{printf "%-10s %s\n", $1, $2}'
+    exit 0
+fi
+
+if ((${#sprite_list[@]} + ${#large_list[@]} + ${#small_list[@]} == 0)); then
+    plain "data belum ada, jalankan: legendfetch-build"
+fi
+
+if [[ -n $name ]]; then
+    found=""
+    for c in "${want_cats[@]}"; do
+        f=("$LF_DATA/sprite/$c/$name".*.six)
+        if ((${#f[@]})) || [[ -e $LF_DATA/block/large/$c/$name.txt || -e $LF_DATA/block/small/$c/$name.txt ]]; then
+            found=1
+            break
+        fi
+    done
+    if [[ -z $found ]]; then
+        printf "legendfetch: Pokemon '%s' tidak ada.\n" "$name" >&2
+        # saran: nama yang mengandung teks yang diketik, atau sebaliknya
+        hint=()
+        for e in "${large_list[@]}"; do
+            read -r c n _ <<<"$e"
+            [[ $cats == *" $c "* ]] || continue
+            p=${n%%-*}
+            [[ $n == *"$name"* || (${#p} -ge 4 && $name == *"$p"*) ]] && hint+=("$n")
+        done
+        if ((${#hint[@]})); then
+            printf 'Mungkin maksudmu: %s\n' "${hint[*]:0:6}" >&2
+        fi
+        printf 'Lihat daftar lengkap: legendfetch --list\n' >&2
+        exit 1
+    fi
+fi
+
+# ------------------------------------------------------------------ terminal
+rows=0
+cols=0
+if sz=$(stty size 2>/dev/null </dev/tty); then
+    rows=${sz% *}
+    cols=${sz#* }
+fi
+[[ -n $rows && -n $cols && $rows$cols != *[!0-9]* ]] || rows=0 cols=0
+if ((rows == 0 || cols == 0)) && [[ -n $LINES && -n $COLUMNS && $LINES$COLUMNS != *[!0-9]* ]]; then
+    rows=$LINES
+    cols=$COLUMNS
+fi
+
+last=""
+read -r last 2>/dev/null <"$LF_STATE/last"
+
+# ok_entry ABAIKAN_UKURAN: apakah entri e_* yang baru diurai boleh dipakai
+ok_entry() {
+    [[ $cats == *" $e_cat "* ]] || return 1
+    [[ -z $name || $e_name == "$name" ]] || return 1
+    [[ -n $1 ]] || ((cols >= e_w + NEED_COLS && rows >= e_h + NEED_ROWS))
+}
+
+# pick_from JENIS [ABAIKAN_UKURAN] -> p_cat p_name p_w p_h p_file
+pick_from() {
+    local kind=$1 ignore=$2 n i t e
+    local -n L=${kind}_list
+    n=${#L[@]}
+    ((n)) || return 1
+    if [[ -z $name ]]; then
+        for ((t = 0; t < TRIES; t++)); do
+            i=$(((${SRANDOM:-$RANDOM}) % n))
+            parse "$kind" "${L[i]}" && ok_entry "$ignore" || continue
+            ((n > 1)) && [[ $e_name == "$last" ]] && continue
+            p_cat=$e_cat p_name=$e_name p_w=$e_w p_h=$e_h p_file=$e_file
+            return 0
+        done
+    fi
+    # Cadangan: periksa semua (nama tertentu, atau sedikit sekali yang muat).
+    local fit=() other=()
+    for e in "${L[@]}"; do
+        parse "$kind" "$e" && ok_entry "$ignore" || continue
+        if [[ -z $name && $e_name == "$last" ]]; then other+=("$e"); else fit+=("$e"); fi
+        [[ -n $name ]] && break
+    done
+    ((${#fit[@]})) || fit=("${other[@]}")
+    ((${#fit[@]})) || return 1
+    parse "$kind" "${fit[$(((${SRANDOM:-$RANDOM}) % ${#fit[@]}))]}"
+    p_cat=$e_cat p_name=$e_name p_w=$e_w p_h=$e_h p_file=$e_file
+}
+
+sprite_terminal_ok() {
+    [[ $TERM == foot* ]] || return 1
+    [[ -z $TMUX && -z $STY && $TERM != screen* && $TERM != tmux* ]] || return 1
+    [[ -t 1 ]] || return 1
+    local want="" k v
+    while IFS='=' read -r k v; do
+        [[ $k == reply ]] && want=$v
+    done 2>/dev/null <"$LF_DATA/sprite/cell"
+    [[ -n $want ]] || return 1
+    # Tanya ukuran sel (\e[16t) lalu DA1 (\e[c). Baca sampai balasan DA1 (huruf 'c'):
+    # semua balasan habis terbaca sehingga tidak bocor ke prompt. Batas 0.1 detik.
+    # `read -n` membuat terminal non-kanonik, -s mematikan echo; bash memulihkannya.
+    local fd buf=""
+    exec {fd}<>/dev/tty 2>/dev/null || return 1
+    printf '\033[16t\033[c' >&"$fd"
+    IFS= read -r -s -t 0.1 -d c -n 128 -u "$fd" buf
+    exec {fd}>&-
+    buf=${buf#*$'\e['}
+    buf=${buf%%t*}
+    [[ $buf == "$want" ]]
+}
+
+mode=""
+case $force in
+    sprite)
+        pick_from sprite 1 && mode=sprite
+        [[ -n $mode ]] || plain "tidak ada sprite yang cocok (jalankan legendfetch-build)"
+        ;;
+    block)
+        if pick_from large || pick_from small || pick_from small 1; then mode=block; fi
+        [[ -n $mode ]] || plain "tidak ada data block yang cocok (jalankan legendfetch-build)"
+        ;;
+    *)
+        # Terminal baru ditanya kalau memang ada sprite yang muat.
+        if pick_from sprite && sprite_terminal_ok; then
+            mode=sprite
+        elif pick_from large || pick_from small; then
+            mode=block
+        fi
+        ;;
+esac
+
+if [[ -z $mode ]]; then
+    [[ -n $name ]] && plain "jendela terlalu kecil untuk $name (${cols}x${rows}), pakai fastfetch biasa"
+    plain ""
+fi
+
+# ------------------------------------------------------------------ cek sebelum exec
+# Setelah exec berhasil, script tidak bisa lagi pindah ke fastfetch biasa.
+command -v fastfetch >/dev/null 2>&1 || plain ""
+[[ -s $p_file && -r $p_file ]] || plain "file gambar rusak/kosong: $p_file (jalankan legendfetch-build)"
+[[ -r $LF_CONFIG ]] || plain "config tidak ada: $LF_CONFIG (jalankan install.sh)"
+
+# Simpan Pokemon terakhir; gagal menulis diabaikan.
+{ [[ -d $LF_STATE ]] || mkdir -p "$LF_STATE"; printf '%s\n' "$p_name" >"$LF_STATE/last"; } 2>/dev/null
+
+# "charizard-mega-x" -> "Charizard Mega X"
+LEGENDFETCH_NAME=""
+rest=$p_name
+while [[ -n $rest ]]; do
+    w=${rest%%-*}
+    LEGENDFETCH_NAME+="${LEGENDFETCH_NAME:+ }${w^}"
+    if [[ $rest == *-* ]]; then rest=${rest#*-}; else rest=""; fi
+done
+[[ $p_cat == mega ]] || LEGENDFETCH_NAME+=" (${p_cat^})"
+export LEGENDFETCH_NAME
+
+if [[ $mode == sprite ]]; then
+    exec fastfetch --config "$LF_CONFIG" --logo-type raw --logo "$p_file" \
+        --logo-width "$p_w" --logo-height "$p_h"
+else
+    exec fastfetch --config "$LF_CONFIG" --logo-type file-raw --logo "$p_file" \
+        --logo-width "$p_w" --logo-height "$p_h"
+fi
